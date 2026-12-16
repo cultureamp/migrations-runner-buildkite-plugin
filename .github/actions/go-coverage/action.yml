@@ -138,6 +138,22 @@ runs:
         # write coverage to job summary
         cat code-coverage-results.md >> "${GITHUB_STEP_SUMMARY}"
 
+    - name: Enforce Go statement coverage floor
+      shell: bash
+      working-directory: '${{ inputs.working-directory }}'
+      run: |
+        awk -v minimum="$MINIMUM" '
+          NR > 1 { total += $2; if ($3 > 0) covered += $2 }
+          END {
+            if (!total) { print "No Go statement coverage data"; exit 1 }
+            printf "Go statement coverage: %.2f%% (minimum %s%%)\n", 100 * covered / total, minimum
+            if (100 * covered < minimum * total) exit 1
+          }
+        ' "$ARTIFACTS_DIR/coverage.out"
+      env:
+        ARTIFACTS_DIR: '${{ steps.setup.outputs.artifacts-dir }}'
+        MINIMUM: '${{ inputs.coverage-threshold-min }}'
+
     - name: Cleanup
       if: 'always()'
       working-directory: '${{ inputs.working-directory }}'
