@@ -10,6 +10,7 @@ import (
 	awsinternal "github.com/cultureamp/migrations-runner-buildkite-plugin/aws"
 	"github.com/cultureamp/migrations-runner-buildkite-plugin/buildkite"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/cloudwatchlogs"
 	"github.com/aws/aws-sdk-go-v2/service/ecs"
@@ -25,6 +26,46 @@ type ConfigFetcher interface {
 }
 
 func (trp TaskRunnerPlugin) Run(ctx context.Context, fetcher ConfigFetcher, waiter WaitForCompletion) error {
+	return trp.run(ctx, fetcher, waiter, awsconfig.LoadDefaultConfig)
+}
+
+func (trp TaskRunnerPlugin) HandleResults(ctx context.Context, output *ecs.DescribeTasksOutput, err error, bkAgent buildkite.AgentAPI, config Config) error {
+	if err != nil {
+		// This comparison is hacky, but is the only way that I could get the wrapped errors surfaced
+		// from the AWS library to be properly handled. It would be better if this was done using errors.As
+		if strings.Contains(err.Error(), "exceeded max wait time for TasksStopped waiter") {
+			err := bkAgent.Annotate(ctx, fmt.Sprintf("Task did not complete successfully within timeout (%d seconds)", config.TimeOut), "error", "migrations-runner")
+			if err != nil {
+				return fmt.Errorf("failed to annotate buildkite with task timeout failure: %w", err)
+			}
+
+			return errors.New("task did not complete within the time limit")
+		}
+
+		bkerr := bkAgent.Annotate(ctx, fmt.Sprintf("failed to wait for task completion: %v\n", err), "error", "migrations-runner")
+		if bkerr != nil {
+			return fmt.Errorf("failed to annotate buildkite with task wait failure: %w, annotation error: %w", err, bkerr)
+		}
+	} else if len(output.Failures) > 0 {
+		// There is still a scenario where the task could return failures but this isn't handled by the waiter
+		// This is due to the waiter only returning errors in scenarios where there are issues querying the task
+		// or scheduling the task. For a list of the Failures that can be returned in this case, see:
+		// https://docs.aws.amazon.com/AmazonECS/latest/developerguide/api_failures_messages.html
+		// specifically, under the `DescribeTasks` API.
+		err := bkAgent.Annotate(ctx, fmt.Sprintf("Task did not complete successfully: %v", output.Failures[0]), "error", "migrations-runner")
+		if err != nil {
+			return fmt.Errorf("failed to annotate buildkite with task failure: %w", err)
+		}
+
+		return fmt.Errorf("task did not complete successfully: %v", output.Failures[0])
+	}
+
+	return nil
+}
+
+func (trp TaskRunnerPlugin) run(ctx context.Context, fetcher ConfigFetcher, waiter WaitForCompletion,
+	loadConfig func(context.Context, ...func(*awsconfig.LoadOptions) error) (aws.Config, error),
+) error {
 	var config Config
 
 	err := fetcher.Fetch(&config)
@@ -36,7 +77,7 @@ func (trp TaskRunnerPlugin) Run(ctx context.Context, fetcher ConfigFetcher, wait
 
 	buildkite.Log("Executing task-runner plugin\n")
 
-	cfg, err := awsconfig.LoadDefaultConfig(ctx)
+	cfg, err := loadConfig(ctx)
 	if err != nil {
 		return fmt.Errorf("config load failed: %w", err)
 	}
@@ -115,40 +156,6 @@ func (trp TaskRunnerPlugin) Run(ctx context.Context, fetcher ConfigFetcher, wait
 	}
 
 	buildkite.Log("done. \n")
-
-	return nil
-}
-
-func (trp TaskRunnerPlugin) HandleResults(ctx context.Context, output *ecs.DescribeTasksOutput, err error, bkAgent buildkite.AgentAPI, config Config) error {
-	if err != nil {
-		// This comparison is hacky, but is the only way that I could get the wrapped errors surfaced
-		// from the AWS library to be properly handled. It would be better if this was done using errors.As
-		if strings.Contains(err.Error(), "exceeded max wait time for TasksStopped waiter") {
-			err := bkAgent.Annotate(ctx, fmt.Sprintf("Task did not complete successfully within timeout (%d seconds)", config.TimeOut), "error", "migrations-runner")
-			if err != nil {
-				return fmt.Errorf("failed to annotate buildkite with task timeout failure: %w", err)
-			}
-
-			return errors.New("task did not complete within the time limit")
-		}
-
-		bkerr := bkAgent.Annotate(ctx, fmt.Sprintf("failed to wait for task completion: %v\n", err), "error", "migrations-runner")
-		if bkerr != nil {
-			return fmt.Errorf("failed to annotate buildkite with task wait failure: %w, annotation error: %w", err, bkerr)
-		}
-	} else if len(output.Failures) > 0 {
-		// There is still a scenario where the task could return failures but this isn't handled by the waiter
-		// This is due to the waiter only returning errors in scenarios where there are issues querying the task
-		// or scheduling the task. For a list of the Failures that can be returned in this case, see:
-		// https://docs.aws.amazon.com/AmazonECS/latest/developerguide/api_failures_messages.html
-		// specifically, under the `DescribeTasks` API.
-		err := bkAgent.Annotate(ctx, fmt.Sprintf("Task did not complete successfully: %v", output.Failures[0]), "error", "migrations-runner")
-		if err != nil {
-			return fmt.Errorf("failed to annotate buildkite with task failure: %w", err)
-		}
-
-		return fmt.Errorf("task did not complete successfully: %v", output.Failures[0])
-	}
 
 	return nil
 }
